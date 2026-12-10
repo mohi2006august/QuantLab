@@ -5,36 +5,27 @@ from pathlib import Path
 from typing import Any
 
 
+# Metric -> whether lower is better.
+_FRONTIER_METRICS = {"perplexity": True, "size_gib": True, "tok_s": False}
+
+
 def pareto_frontier(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    measured = [row for row in rows if row.get("status") == "completed"]
-    frontier = []
-    for candidate in measured:
-        candidate_ppl = candidate.get("perplexity")
-        candidate_size = candidate.get("size_gib")
-        candidate_speed = candidate.get("tok_s")
-        dominated = False
-        if candidate_ppl is None or candidate_size is None or candidate_speed is None:
-            frontier.append(candidate)
-            continue
-        for other in measured:
-            if other is candidate or any(other.get(metric) is None for metric in ("perplexity", "size_gib", "tok_s")):
-                continue
-            no_worse = (
-                other["perplexity"] <= candidate_ppl
-                and other["size_gib"] <= candidate_size
-                and other["tok_s"] >= candidate_speed
-            )
-            strictly_better = (
-                other["perplexity"] < candidate_ppl
-                or other["size_gib"] < candidate_size
-                or other["tok_s"] > candidate_speed
-            )
-            if no_worse and strictly_better:
-                dominated = True
-                break
-        if not dominated:
-            frontier.append(candidate)
-    return frontier
+    """Completed rows that no other row beats on every metric this run measured.
+
+    Only metrics present on at least one completed row are compared. A row missing one of them is left
+    off the frontier instead of being assumed optimal, and with fewer than two measured metrics there is
+    no trade-off to show, so the frontier is empty.
+    """
+    completed = [row for row in rows if row.get("status") == "completed"]
+    metrics = [name for name in _FRONTIER_METRICS if any(row.get(name) is not None for row in completed)]
+    if len(metrics) < 2:
+        return []
+    candidates = [row for row in completed if all(row.get(name) is not None for name in metrics)]
+    scores = [[row[name] if _FRONTIER_METRICS[name] else -row[name] for name in metrics] for row in candidates]
+    return [
+        row for row, score in zip(candidates, scores)
+        if not any(other != score and all(o <= s for o, s in zip(other, score)) for other in scores)
+    ]
 
 
 def write_html_report(run_id: str, rows: list[dict[str, Any]], output_path: str | Path) -> Path:
@@ -47,7 +38,8 @@ def write_html_report(run_id: str, rows: list[dict[str, Any]], output_path: str 
         is_pareto = (row["method"], row["variant"]) in frontier_keys
         values = [row.get("method"), row.get("variant"), row.get("status"), row.get("perplexity"), row.get("custom_score"), row.get("task_scores_json"), row.get("size_gib"), row.get("batch_size"), row.get("kv_cache_dtype"), row.get("tok_s"), row.get("tok_s_std"), row.get("prefill_ms_estimate"), row.get("ttft_ms"), row.get("error")]
         cells = "".join(f"<td>{html.escape(_display(value))}</td>" for value in values)
-        table_rows.append(f'<tr class="pareto">{cells}<td>{"yes" if is_pareto else ""}</td></tr>')
+        row_class = ' class="pareto"' if is_pareto else ""
+        table_rows.append(f'<tr{row_class}>{cells}<td>{"yes" if is_pareto else ""}</td></tr>')
 
     numeric = [row for row in rows if row.get("size_gib") is not None and row.get("perplexity") is not None]
     svg = _scatter_svg(numeric, frontier_keys)

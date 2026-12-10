@@ -5,10 +5,12 @@ import pytest
 from quantlab.config import load_run_config
 from quantlab import benchmark
 from quantlab.devices import get_device
+from quantlab.evaluate import answer_matches, parse_llama_perplexity, perplexity_chunk_starts
 from quantlab.estimator import estimate_memory, parse_parameter_count
 from quantlab.formats import get_format
 from quantlab.orchestrate import parse_methods, run_matrix
 from quantlab.report import pareto_frontier, write_html_report
+from quantlab.runner import parse_bits
 from quantlab.storage import RunStore, validate_run_id
 
 
@@ -43,7 +45,7 @@ def test_config_validation_and_list_normalization(tmp_path):
 
 
 def test_method_matrix_validation():
-    assert parse_methods("GGUF:q4_k_m,bnb:NF4") == [("gguf", "Q4_K_M"), ("bnb", "nf4")]
+    assert parse_methods("GGUF:q4_k_m,bnb:NF4,gptq:4BIT") == [("gguf", "Q4_K_M"), ("bnb", "nf4"), ("gptq", "4bit")]
     with pytest.raises(ValueError, match="Duplicate"):
         parse_methods("gguf:Q4_K_M,GGUF:q4_k_m")
     with pytest.raises(ValueError, match="Unsupported"):
@@ -120,3 +122,45 @@ def test_pareto_frontier_and_html_escaping(tmp_path):
     content = report_path.read_text(encoding="utf-8")
     assert "run&lt;&amp;" in content
     assert "Q5" in content
+
+
+def test_pareto_frontier_ignores_rows_missing_measured_metrics():
+    def row(variant, perplexity, size, speed=None):
+        return {"method": "gguf", "variant": variant, "status": "completed", "perplexity": perplexity, "size_gib": size, "tok_s": speed}
+
+    # No benchmark ran: the frontier is perplexity vs size, and a row without perplexity is not on it.
+    rows = [row("Q4", 6.0, 4.0), row("Q5", 6.5, 5.0), row("Q8", None, 8.0)]
+    assert [item["variant"] for item in pareto_frontier(rows)] == ["Q4"]
+    # A row missing throughput while others have it is not assumed optimal.
+    rows = [row("Q4", 6.0, 4.0, 20.0), row("Q5", 5.5, 5.0, 15.0), row("Q8", 5.0, 8.0)]
+    assert [item["variant"] for item in pareto_frontier(rows)] == ["Q4", "Q5"]
+    # Size alone is not a trade-off.
+    assert pareto_frontier([row("Q4", None, 4.0)]) == []
+
+
+def test_perplexity_protocol_matches_llama_perplexity():
+    assert perplexity_chunk_starts(4096, 2048) == [0, 2048]
+    assert perplexity_chunk_starts(7000, 2048) == [0, 2048, 4096]
+    with pytest.raises(ValueError, match="at least 4096 tokens"):
+        perplexity_chunk_starts(4095, 2048)
+    output = (
+        "perplexity: calculating perplexity over 4 chunks, n_ctx=2048\n"
+        "perplexity: 2.34 seconds per pass - ETA 0.15 minutes\n"
+        "[1]6.1234,[2]6.5432,[3]6.7000,[4]6.8123,\n"
+        "Final estimate: PPL = 6.8123 +/- 0.04567\n"
+    )
+    assert parse_llama_perplexity(output) == 6.8123
+
+
+def test_answer_matching_accepts_trailing_text_only_at_a_word_boundary():
+    assert answer_matches("  Paris. It is the capital of France.", "paris")
+    assert answer_matches("New   York", "new york")
+    assert not answer_matches("Parisian food", "Paris")
+    assert not answer_matches("42", "4")
+    assert not answer_matches("The answer is Paris", "Paris")
+
+
+def test_bit_width_parsing_is_case_insensitive():
+    assert parse_bits("4") == parse_bits("4bit") == parse_bits("4BIT") == parse_bits("4bits") == 4
+    with pytest.raises(ValueError, match="bit width"):
+        parse_bits("four")

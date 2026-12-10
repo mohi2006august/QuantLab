@@ -76,6 +76,14 @@ def quantize_gguf(model: str, variant: str, output_dir: str | Path) -> Path:
     return quantized_path
 
 
+def parse_bits(variant: str) -> int:
+    """Bit width from a variant such as 4, 4bit or 4BITS."""
+    digits = variant.strip().casefold().removesuffix("bits").removesuffix("bit")
+    if not digits.isdigit():
+        raise ValueError(f"Invalid bit width {variant!r}; use a number such as 4 or 4bit.")
+    return int(digits)
+
+
 def quantize_model(model: str, method: str, variant: str, output_dir: str | Path, calibration_file: str | None = None) -> Path:
     method = method.casefold()
     if method == "gguf":
@@ -99,7 +107,7 @@ def quantize_bnb(model: str, variant: str, output_dir: str | Path) -> Path:
         raise RuntimeError("bitsandbytes quantization requires torch, transformers, and bitsandbytes. Install QuantLab with the gpu extra.") from error
 
     normalized_variant = variant.casefold()
-    bits = 4 if normalized_variant == "nf4" else 8 if normalized_variant == "int8" else int(normalized_variant.removesuffix("bit").removesuffix("bits"))
+    bits = 4 if normalized_variant == "nf4" else 8 if normalized_variant == "int8" else parse_bits(variant)
     if bits not in (4, 8):
         raise ValueError("bitsandbytes supports the configured 4-bit and 8-bit presets.")
     quant_config = BitsAndBytesConfig(
@@ -148,7 +156,7 @@ def quantize_transformers_backend(model: str, method: str, variant: str, output_
             from gptqmodel import GPTQModel, QuantizeConfig
         except ImportError as error:
             raise RuntimeError("GPTQ requires GPTQModel. Install the GPTQ extra for a compatible GPU.") from error
-        bits = int(variant.removesuffix("bit").removesuffix("bits"))
+        bits = parse_bits(variant)
         quantized = GPTQModel.load(model, QuantizeConfig(bits=bits, group_size=128))
         quantized.quantize(calibration_text)
         quantized.save(str(output_dir))
@@ -159,7 +167,7 @@ def quantize_transformers_backend(model: str, method: str, variant: str, output_
             from transformers import AutoTokenizer
         except ImportError as error:
             raise RuntimeError("AWQ requires AutoAWQ. Install the AWQ extra for a compatible GPU.") from error
-        bits = int(variant.removesuffix("bit").removesuffix("bits"))
+        bits = parse_bits(variant)
         tokenizer = AutoTokenizer.from_pretrained(model, trust_remote_code=True)
         quantized = AutoAWQForCausalLM.from_pretrained(model, low_cpu_mem_usage=True, use_cache=False)
         quantized.quantize(

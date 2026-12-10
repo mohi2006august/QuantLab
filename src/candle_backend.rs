@@ -17,54 +17,60 @@ pub fn supports_local_model(path: &Path) -> bool {
     if !config_path.is_file() || !tokenizer_path.is_file() {
         return false;
     }
-    let config = fs::read(config_path).ok().and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
-    config.as_ref().and_then(|value| value["model_type"].as_str())
+    let Some(config) = fs::read(config_path).ok().and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok()) else {
+        return false;
+    };
+    config["model_type"].as_str()
         .is_some_and(|model_type| matches!(model_type, "llama" | "mistral" | "qwen2" | "qwen3" | "gemma" | "gemma2" | "phi" | "phi3"))
+        && !is_quantized_checkpoint(path, &config)
         && collect_safetensors(path).is_ok_and(|files| !files.is_empty())
 }
 
-pub fn evaluate_perplexity(path: &Path, text_path: &Path, stride: usize, max_length: Option<usize>) -> Result<Value> {
+/// GPTQ, AWQ, bitsandbytes and FP8 (compressed-tensors) checkpoints store packed weights and scales that
+/// Candle's dense loaders would misread, so callers send them to the Transformers adapter instead.
+fn is_quantized_checkpoint(path: &Path, config: &Value) -> bool {
+    ["quantization_config", "compression_config"].iter().any(|key| config.get(*key).is_some_and(|value| !value.is_null()))
+        || ["quantize_config.json", "quant_config.json"].iter().any(|name| path.join(name).is_file())
+}
+
+/// Perplexity with the protocol in `crate::perplexity_chunk_starts`, which matches llama-perplexity.
+pub fn evaluate_perplexity(path: &Path, text_path: &Path, context_length: usize) -> Result<Value> {
     let mut model = CandleLlama::load(path)?;
+    if context_length > model.max_position_embeddings {
+        bail!("Perplexity context length {context_length} exceeds the model maximum ({}).", model.max_position_embeddings);
+    }
     let text = fs::read_to_string(text_path).with_context(|| format!("Could not read evaluation text {}", text_path.display()))?;
     let tokens = model.tokenizer.encode(text, true).map_err(anyhow::Error::msg)?.get_ids().to_vec();
-    if tokens.len() < 2 {
-        bail!("Evaluation text must encode to at least two tokens.");
-    }
-    let model_max_length = model.max_position_embeddings;
-    let context_length = max_length.unwrap_or(model_max_length);
-    if context_length < 2 || context_length > model_max_length || stride == 0 || stride > context_length {
-        bail!("Stride must be positive and no greater than a context length between 2 and the model maximum ({model_max_length}).");
-    }
-    let mut previous_end = 0usize;
-    let mut begin = 0usize;
+    let starts = crate::perplexity_chunk_starts(tokens.len(), context_length)?;
+    // llama-perplexity starts every chunk with BOS when the tokenizer adds one; do the same.
+    let bos = model.leading_special_token()?.filter(|bos| tokens.first() == Some(bos));
+    let first = context_length / 2;
     let mut negative_log_likelihood = 0.0f64;
     let mut target_count = 0usize;
-    while begin < tokens.len() - 1 {
-        let end = (begin + context_length).min(tokens.len());
-        let target_start = previous_end.max(begin + 1);
+    for start in starts {
+        let mut chunk = tokens[start..start + context_length].to_vec();
+        if let Some(bos) = bos { chunk[0] = bos; }
         model.reset();
         let mut cache = None;
-        for input_index in begin..end - 1 {
-            let input = Tensor::new(&[tokens[input_index]], &model.device)?.reshape((1, 1))?;
-            let logits = model.forward(&input, input_index - begin, &mut cache)?.to_vec1::<f32>()?;
-            let target_index = input_index + 1;
-            if target_index >= target_start {
-                negative_log_likelihood += negative_log_probability(&logits, tokens[target_index] as usize)?;
-                target_count += 1;
+        // The unscored first half goes through in one forward pass; its last logits predict the first scored token.
+        // Candle's decoders only return last-position logits, so the scored half is stepped one token at a time.
+        let prefix = Tensor::new(&chunk[..=first], &model.device)?.unsqueeze(0)?;
+        let mut logits = model.forward(&prefix, 0, &mut cache)?.to_vec1::<f32>()?;
+        for position in first + 1..context_length {
+            negative_log_likelihood += negative_log_probability(&logits, chunk[position] as usize)?;
+            target_count += 1;
+            if position + 1 < context_length {
+                let input = Tensor::new(&chunk[position..=position], &model.device)?.unsqueeze(0)?;
+                logits = model.forward(&input, position, &mut cache)?.to_vec1::<f32>()?;
             }
         }
-        previous_end = end;
-        if end == tokens.len() { break; }
-        begin += stride;
-    }
-    if target_count == 0 {
-        bail!("Evaluation text did not produce any scored tokens.");
     }
     let mean_nll = negative_log_likelihood / target_count as f64;
     Ok(json!({
         "perplexity": mean_nll.exp(),
         "tokens": target_count,
         "mean_nll": mean_nll,
+        "context_length": context_length,
         "runtime": "candle",
         "architecture": model.architecture,
     }))
@@ -126,7 +132,7 @@ pub fn evaluate_prompt_suite(path: &Path, suite: &Value, max_new_tokens: usize, 
         let prompt = item["prompt"].as_str().context("Each prompt-suite item needs a string 'prompt'")?;
         let completion = model.generate(prompt, max_new_tokens)?;
         let expected = item["expected"].as_str();
-        let exact_match = expected.map(|answer| completion.trim().eq_ignore_ascii_case(answer.trim()));
+        let exact_match = expected.map(|answer| crate::answer_matches(&completion, answer));
         if let Some(matched) = exact_match {
             exact_matches.push(matched);
         }
@@ -190,7 +196,7 @@ enum DecoderModel {
 impl CandleLlama {
     fn load(path: &Path) -> Result<Self> {
         if !supports_local_model(path) {
-            bail!("Candle supports local Llama, Mistral, Qwen2, Qwen3, Gemma, Gemma 2, Phi, and Phi-3 models with config.json, tokenizer.json, and safetensors weights.");
+            bail!("Candle supports unquantized local Llama, Mistral, Qwen2, Qwen3, Gemma, Gemma 2, Phi, and Phi-3 models with config.json, tokenizer.json, and safetensors weights.");
         }
         let config_bytes = fs::read(path.join("config.json"))?;
         let config_json: Value = serde_json::from_slice(&config_bytes).context("Invalid model config.json")?;
@@ -255,6 +261,15 @@ impl CandleLlama {
         };
         let tokenizer = Tokenizer::from_file(path.join("tokenizer.json")).map_err(anyhow::Error::msg)?;
         Ok(Self { model, tokenizer, architecture, max_position_embeddings, eos_token_ids, device, dtype })
+    }
+
+    /// The special token (usually BOS) the tokenizer puts in front of encoded text, if any.
+    fn leading_special_token(&self) -> Result<Option<u32>> {
+        let with_special = self.tokenizer.encode("a", true).map_err(anyhow::Error::msg)?;
+        let without_special = self.tokenizer.encode("a", false).map_err(anyhow::Error::msg)?;
+        let (with_special, without_special) = (with_special.get_ids(), without_special.get_ids());
+        Ok((with_special.len() > without_special.len() && with_special[1..].starts_with(without_special))
+            .then(|| with_special[0]))
     }
 
     fn generate(&mut self, prompt: &str, max_new_tokens: usize) -> Result<String> {
@@ -379,6 +394,26 @@ mod tests {
             assert!(supports_local_model(directory.path()));
         }
         fs::write(directory.path().join("config.json"), r#"{"model_type":"other"}"#).unwrap();
+        assert!(!supports_local_model(directory.path()));
+    }
+
+    #[test]
+    fn leaves_quantized_checkpoints_to_the_transformers_adapter() {
+        let directory = tempfile::tempdir().unwrap();
+        fs::write(directory.path().join("tokenizer.json"), "{}").unwrap();
+        fs::write(directory.path().join("model.safetensors"), []).unwrap();
+        fs::write(directory.path().join("config.json"), r#"{"model_type":"llama","quantization_config":null}"#).unwrap();
+        assert!(supports_local_model(directory.path()));
+        for config in [
+            r#"{"model_type":"llama","quantization_config":{"quant_method":"gptq","bits":4}}"#,
+            r#"{"model_type":"qwen2","quantization_config":{"quant_method":"awq"}}"#,
+            r#"{"model_type":"llama","compression_config":{"format":"float-quantized"}}"#,
+        ] {
+            fs::write(directory.path().join("config.json"), config).unwrap();
+            assert!(!supports_local_model(directory.path()), "{config}");
+        }
+        fs::write(directory.path().join("config.json"), r#"{"model_type":"llama"}"#).unwrap();
+        fs::write(directory.path().join("quantize_config.json"), "{}").unwrap();
         assert!(!supports_local_model(directory.path()));
     }
 

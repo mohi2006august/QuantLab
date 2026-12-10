@@ -18,57 +18,96 @@ def _transformers():
     return torch, AutoModelForCausalLM, AutoTokenizer
 
 
-def evaluate_perplexity(model_path: str, text_path: str, stride: int = 512, max_length: int | None = None) -> dict[str, float]:
+# Shared by every backend so GGUF and safetensors rows in one matrix are comparable.
+DEFAULT_PERPLEXITY_CONTEXT = 2048
+
+
+def perplexity_chunk_starts(token_count: int, context_length: int) -> list[int]:
+    """Chunk starts for QuantLab's perplexity protocol, which mirrors llama.cpp's llama-perplexity.
+
+    The text is cut into non-overlapping chunks of ``context_length`` tokens (a partial tail is dropped) and
+    only the second half of each chunk is scored, so every scored token sees at least half a window of
+    context. Like llama-perplexity, at least two full chunks are required.
+    """
+    if context_length < 4:
+        raise ValueError("Perplexity context length must be at least 4 tokens.")
+    chunk_count = token_count // context_length
+    if chunk_count < 2:
+        raise ValueError(
+            f"Perplexity with a {context_length}-token context needs at least {2 * context_length} tokens of "
+            f"evaluation text, but it encodes to {token_count}; use a longer text or a smaller context length."
+        )
+    return [chunk * context_length for chunk in range(chunk_count)]
+
+
+def parse_llama_perplexity(output: str) -> float:
+    matches = re.findall(r"(?:perplexity|ppl)\s*[:=]\s*([0-9]+(?:\.[0-9]+)?)", output, re.IGNORECASE)
+    if not matches:
+        raise RuntimeError("Could not find a perplexity value in llama-perplexity output.")
+    return float(matches[-1])
+
+
+def evaluate_perplexity(model_path: str, text_path: str, context_length: int = DEFAULT_PERPLEXITY_CONTEXT) -> dict[str, float]:
     if Path(model_path).suffix.casefold() == ".gguf":
         executable = shutil.which("llama-perplexity")
         if not executable:
             raise RuntimeError("GGUF perplexity evaluation requires llama-perplexity on PATH (from llama.cpp).")
         completed = subprocess.run(
-            [executable, "-m", model_path, "-f", text_path, "-c", str(max_length or 2048)],
+            [executable, "-m", model_path, "-f", text_path, "-c", str(context_length)],
             capture_output=True,
+            stdin=subprocess.DEVNULL,
             text=True,
             check=False,
         )
         if completed.returncode:
             raise RuntimeError(f"llama-perplexity failed ({completed.returncode}): {completed.stderr[-4000:]}")
-        output = completed.stdout + "\n" + completed.stderr
-        matches = re.findall(r"(?:perplexity|ppl)\s*[:=]\s*([0-9]+(?:\.[0-9]+)?)", output, re.IGNORECASE)
-        if not matches:
-            raise RuntimeError("Could not find a perplexity value in llama-perplexity output.")
-        return {"perplexity": float(matches[-1]), "tokens": 0.0}
+        perplexity = parse_llama_perplexity(completed.stdout + "\n" + completed.stderr)
+        return {"perplexity": perplexity, "tokens": 0.0, "context_length": context_length}
     torch, AutoModelForCausalLM, AutoTokenizer = _transformers()
     tokenizer = AutoTokenizer.from_pretrained(model_path, use_fast=True)
     model = AutoModelForCausalLM.from_pretrained(model_path, device_map="auto")
     model.eval()
+    model_limit = getattr(model.config, "max_position_embeddings", None)
+    if model_limit and context_length > model_limit:
+        raise ValueError(f"Perplexity context length {context_length} exceeds the model maximum ({model_limit}).")
     text = Path(text_path).read_text(encoding="utf-8")
     token_ids = tokenizer(text, return_tensors="pt").input_ids
-    sequence_length = token_ids.size(1)
-    context_length = max_length or getattr(model.config, "max_position_embeddings", 2048)
-    if stride < 1 or context_length < 2 or stride > context_length:
-        raise ValueError("Stride must be between one and the model context length; context length must be at least two.")
-    if sequence_length < 2:
-        raise ValueError("The evaluation text must contain at least two tokens.")
+    starts = perplexity_chunk_starts(token_ids.size(1), context_length)
+    # llama-perplexity starts every chunk with BOS when the tokenizer adds one; do the same.
+    bos_id = tokenizer.bos_token_id
+    add_bos = bos_id is not None and int(token_ids[0, 0]) == bos_id
+    first = context_length // 2
+    scored_per_chunk = context_length - 1 - first
 
     device = next(model.parameters()).device
     negative_log_likelihood = 0.0
     target_count = 0
-    previous_end = 0
     with torch.inference_mode():
-        for begin in range(0, sequence_length, stride):
-            end = min(begin + context_length, sequence_length)
-            target_length = end - previous_end
-            inputs = token_ids[:, begin:end].to(device)
+        for start in starts:
+            inputs = token_ids[:, start:start + context_length].clone()
+            if add_bos:
+                inputs[0, 0] = bos_id
+            inputs = inputs.to(device)
             labels = inputs.clone()
-            labels[:, :-target_length] = -100
+            labels[:, :first + 1] = -100
             loss = model(inputs, labels=labels).loss
-            scored_tokens = max(1, target_length - (1 if previous_end == 0 else 0))
-            negative_log_likelihood += float(loss) * scored_tokens
-            target_count += scored_tokens
-            previous_end = end
-            if end >= sequence_length:
-                break
+            negative_log_likelihood += float(loss) * scored_per_chunk
+            target_count += scored_per_chunk
     mean_loss = negative_log_likelihood / target_count
-    return {"perplexity": math.exp(mean_loss), "tokens": float(target_count), "mean_nll": mean_loss}
+    return {"perplexity": math.exp(mean_loss), "tokens": float(target_count), "mean_nll": mean_loss, "context_length": context_length}
+
+
+def answer_matches(completion: str, expected: str) -> bool:
+    """Case- and whitespace-insensitive match that also accepts the answer followed by more text.
+
+    Greedy completions rarely stop right after the answer, so "Paris. It is the capital" matches
+    "Paris", while "Parisian" does not.
+    """
+    answer = " ".join(completion.split()).casefold()
+    reference = " ".join(expected.split()).casefold()
+    if not reference:
+        return not answer
+    return answer.startswith(reference) and (len(answer) == len(reference) or not answer[len(reference)].isalnum())
 
 
 def evaluate_prompt_suite(
@@ -92,7 +131,6 @@ def evaluate_prompt_suite(
         judge_tokenizer = AutoTokenizer.from_pretrained(judge_model_path, use_fast=True)
         judge_model = AutoModelForCausalLM.from_pretrained(judge_model_path, device_map="auto")
         judge_model.eval()
-        judge_model.eval()
     results = []
     for index, item in enumerate(suite):
         if not isinstance(item, dict) or not isinstance(item.get("prompt"), str):
@@ -104,7 +142,7 @@ def evaluate_prompt_suite(
         expected = item.get("expected")
         exact_match = None
         if isinstance(expected, str):
-            exact_match = completion.casefold() == expected.strip().casefold()
+            exact_match = answer_matches(completion, expected)
         judge_pass = None
         if judge_model is not None and isinstance(expected, str):
             judge_prompt = (
@@ -149,6 +187,7 @@ def _evaluate_gguf_prompt_suite(model_path: str, suite: list[Any], max_new_token
         completed = subprocess.run(
             [executable, "-m", model_path, "-p", item["prompt"], "-n", str(max_new_tokens), "--simple-io", "--no-display-prompt"],
             capture_output=True,
+            stdin=subprocess.DEVNULL,
             text=True,
             check=False,
         )
@@ -156,7 +195,7 @@ def _evaluate_gguf_prompt_suite(model_path: str, suite: list[Any], max_new_token
             raise RuntimeError(f"llama-cli prompt evaluation failed ({completed.returncode}): {completed.stderr[-2000:]}")
         completion = completed.stdout.strip()
         expected = item.get("expected")
-        exact_match = completion.casefold() == expected.strip().casefold() if isinstance(expected, str) else None
+        exact_match = answer_matches(completion, expected) if isinstance(expected, str) else None
         judge_pass = None
         if judge_model is not None and isinstance(expected, str):
             judge_prompt = f"Decide whether the answer is correct and satisfies the reference. Reply exactly PASS or FAIL.\nQuestion: {item['prompt']}\nReference: {expected}\nAnswer: {completion}\nDecision:"
