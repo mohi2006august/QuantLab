@@ -104,8 +104,7 @@ def build_parser() -> argparse.ArgumentParser:
     evaluate.add_argument("--limit", type=int, help="Limit evaluation examples for a smoke-sized benchmark")
     evaluate.add_argument("--seed", type=int, default=1234)
     evaluate.add_argument("--output", help="Write full evaluation results to JSON")
-    evaluate.add_argument("--stride", type=int, default=512)
-    evaluate.add_argument("--max-length", type=int)
+    evaluate.add_argument("--max-length", type=int, default=2048, help="Perplexity context length in tokens (same protocol as llama-perplexity -c)")
     evaluate.set_defaults(handler=_evaluate)
 
     benchmark = commands.add_parser("benchmark", help="Measure generation throughput")
@@ -300,7 +299,7 @@ def _evaluate(args: argparse.Namespace) -> int:
         raise ValueError("Provide --text-file, --prompt-suite, --tasks, or a combination.")
     result = {}
     if args.text_file:
-        result["perplexity"] = evaluate_perplexity(args.model_path, args.text_file, args.stride, args.max_length)
+        result["perplexity"] = evaluate_perplexity(args.model_path, args.text_file, args.max_length)
     if args.prompt_suite:
         result["custom"] = evaluate_prompt_suite(args.model_path, args.prompt_suite, judge_model_path=args.judge_model)
     if args.tasks:

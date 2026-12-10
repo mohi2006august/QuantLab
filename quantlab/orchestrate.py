@@ -25,10 +25,7 @@ def parse_methods(specification: str) -> list[tuple[str, str]]:
             raise ValueError(f"Invalid method {item!r}; method and variant are both required.")
         if method not in supported:
             raise ValueError(f"Unsupported method {method!r}; choose from {', '.join(sorted(supported))}.")
-        if method == "gguf":
-            variant = variant.upper()
-        elif method in {"bnb", "fp8"}:
-            variant = variant.casefold()
+        variant = variant.upper() if method == "gguf" else variant.casefold()
         methods.append((method, variant))
     if not methods:
         raise ValueError("Specify at least one method.")

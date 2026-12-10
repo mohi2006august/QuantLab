@@ -125,10 +125,9 @@ enum Commands {
         prompt_suite: Option<PathBuf>,
         #[arg(long, default_value_t = 128)]
         max_new_tokens: usize,
-        #[arg(long, default_value_t = 512)]
-        stride: usize,
-        #[arg(long)]
-        max_length: Option<usize>,
+        /// Perplexity context length in tokens (same protocol as llama-perplexity -c).
+        #[arg(long, default_value_t = PERPLEXITY_CONTEXT)]
+        max_length: usize,
         #[arg(long)]
         tasks: Option<String>,
         #[arg(long)]
@@ -274,8 +273,8 @@ fn run() -> Result<()> {
         Some(Commands::Report { run_id, output_dir, output }) => {
             report_command(&run_id, &output_dir, output.as_deref())
         }
-        Some(Commands::Evaluate { model_path, text_file, prompt_suite, max_new_tokens, stride, max_length, tasks, limit, seed, judge_model, output }) => {
-            evaluate_command(&model_path, text_file.as_deref(), prompt_suite.as_deref(), max_new_tokens, stride, max_length, tasks.as_deref(), limit, seed, judge_model.as_deref(), output.as_deref())
+        Some(Commands::Evaluate { model_path, text_file, prompt_suite, max_new_tokens, max_length, tasks, limit, seed, judge_model, output }) => {
+            evaluate_command(&model_path, text_file.as_deref(), prompt_suite.as_deref(), max_new_tokens, max_length, tasks.as_deref(), limit, seed, judge_model.as_deref(), output.as_deref())
         }
         Some(Commands::Publish { model_path, repo_id, license, private }) => {
             publish_with_hf_cli(&model_path, &repo_id, &license, private)
@@ -323,7 +322,7 @@ fn benchmark_command(
 ) -> Result<()> {
     if backend == "candle" {
         if !candle_backend::supports_local_model(std::path::Path::new(model_path)) {
-            bail!("The Candle benchmark requires a supported local Llama safetensors model.");
+            bail!("The Candle benchmark requires a supported, unquantized local safetensors model (Llama, Mistral, Qwen2/3, Gemma/Gemma 2, Phi/Phi-3).");
         }
         let batches = parse_usize_list(batch_sizes, batch_size.unwrap_or(1))?;
         let prompts = parse_usize_list(prompt_token_sizes, prompt_tokens)?;
@@ -517,16 +516,25 @@ struct ReportRow {
     error: Option<String>,
 }
 
+/// Completed rows that no other row beats on every metric this run measured. Only metrics present on at least
+/// one completed row are compared; a row missing one of them is left off the frontier instead of being assumed
+/// optimal, and with fewer than two measured metrics there is no trade-off to show.
 fn pareto_keys(rows: &[ReportRow]) -> std::collections::HashSet<(&str, &str)> {
-    rows.iter().filter(|candidate| candidate.status == "completed").filter(|candidate| {
-        let (Some(ppl), Some(size), Some(speed)) = (candidate.perplexity, candidate.size_gib, candidate.tok_s) else { return true; };
-        !rows.iter().any(|other| {
-            if other.method == candidate.method && other.variant == candidate.variant { return false; }
-            let (Some(other_ppl), Some(other_size), Some(other_speed)) = (other.perplexity, other.size_gib, other.tok_s) else { return false; };
-            other.status == "completed" && other_ppl <= ppl && other_size <= size && other_speed >= speed
-                && (other_ppl < ppl || other_size < size || other_speed > speed)
-        })
-    }).map(|row| (row.method.as_str(), row.variant.as_str())).collect()
+    let completed = rows.iter().filter(|row| row.status == "completed").collect::<Vec<_>>();
+    // Oriented so lower is better for every metric.
+    let metrics = |row: &ReportRow| [row.perplexity, row.size_gib, row.tok_s.map(|speed| -speed)];
+    let measured = (0..3).filter(|&index| completed.iter().any(|row| metrics(row)[index].is_some())).collect::<Vec<_>>();
+    if measured.len() < 2 {
+        return std::collections::HashSet::new();
+    }
+    let candidates = completed.iter().filter_map(|row| {
+        let values = metrics(row);
+        measured.iter().map(|&index| values[index]).collect::<Option<Vec<f64>>>().map(|scores| (*row, scores))
+    }).collect::<Vec<_>>();
+    candidates.iter()
+        .filter(|(_, scores)| !candidates.iter().any(|(_, other)| other != scores && other.iter().zip(scores).all(|(o, s)| o <= s)))
+        .map(|(row, _)| (row.method.as_str(), row.variant.as_str()))
+        .collect()
 }
 
 fn fmt_opt(value: Option<f64>) -> String {
@@ -546,7 +554,7 @@ fn find_executable(name: &str) -> Option<PathBuf> {
 
 fn evaluate_command(
     model: &std::path::Path, text_file: Option<&std::path::Path>, prompt_suite: Option<&std::path::Path>,
-    max_new_tokens: usize, stride: usize, max_length: Option<usize>, tasks: Option<&str>, limit: Option<usize>,
+    max_new_tokens: usize, max_length: usize, tasks: Option<&str>, limit: Option<usize>,
     seed: u64, judge_model: Option<&str>, output_path: Option<&std::path::Path>,
 ) -> Result<()> {
     if text_file.is_none() && prompt_suite.is_none() && tasks.is_none() {
@@ -573,7 +581,7 @@ fn evaluate_command(
     }
     if candle_backend::supports_local_model(model) {
         if let Some(corpus) = text_file {
-            result["perplexity"] = candle_backend::evaluate_perplexity(model, corpus, stride, max_length)?;
+            result["perplexity"] = candle_backend::evaluate_perplexity(model, corpus, max_length)?;
         }
         if let Some(suite) = prompt_suite {
             if let Some(judge) = judge_model.filter(|judge| !candle_backend::supports_local_model(std::path::Path::new(judge))) {
@@ -602,8 +610,7 @@ fn evaluate_command(
     }
     if let Some(corpus) = text_file {
         result["perplexity"] = call_python_adapter("perplexity", &[
-            model.as_os_str().to_owned(), corpus.as_os_str().to_owned(), stride.to_string().into(),
-            max_length.map(|value| value.to_string()).unwrap_or_default().into(),
+            model.as_os_str().to_owned(), corpus.as_os_str().to_owned(), max_length.to_string().into(),
         ])?;
     }
     if let Some(suite) = prompt_suite {
@@ -628,7 +635,7 @@ fn evaluate_gguf(
     text_file: Option<&std::path::Path>,
     prompt_suite: Option<&std::path::Path>,
     max_new_tokens: usize,
-    max_length: Option<usize>,
+    context_length: usize,
 ) -> Result<Value> {
     if text_file.is_none() && prompt_suite.is_none() {
         bail!("Provide --text-file, --prompt-suite, or both.");
@@ -638,14 +645,8 @@ fn evaluate_gguf(
     }
     let mut results = json!({});
     if let Some(corpus) = text_file {
-        let executable = find_executable("llama-perplexity").context("llama-perplexity was not found on PATH")?;
-        let measured = Command::new(executable).args(["-m", &model.to_string_lossy(), "-f", &corpus.to_string_lossy(), "-c", &max_length.unwrap_or(2048).to_string()]).output()?;
-        if !measured.status.success() {
-            bail!("llama-perplexity failed: {}", String::from_utf8_lossy(&measured.stderr));
-        }
-        let text = format!("{}\n{}", String::from_utf8_lossy(&measured.stdout), String::from_utf8_lossy(&measured.stderr));
-        let perplexity = parse_perplexity(&text).context("Could not find perplexity in llama-perplexity output")?;
-        results["perplexity"] = json!({"perplexity": perplexity, "tokens": 0});
+        let perplexity = perplexity_gguf(model, corpus, context_length)?;
+        results["perplexity"] = json!({"perplexity": perplexity, "tokens": 0, "context_length": context_length});
     }
     if let Some(suite_path) = prompt_suite {
         let suite: Value = serde_json::from_slice(&fs::read(suite_path).context("Could not read prompt suite")?)?;
@@ -662,10 +663,8 @@ fn evaluate_gguf(
             }
             let completion = String::from_utf8_lossy(&generated.stdout).trim().to_owned();
             let expected = item.get("expected").and_then(Value::as_str);
-            if let Some(expected) = expected {
-                exact_matches.push(completion.trim().eq_ignore_ascii_case(expected.trim()));
-            }
-            let exact_match = expected.map(|value| completion.trim().eq_ignore_ascii_case(value.trim()));
+            let exact_match = expected.map(|value| answer_matches(&completion, value));
+            exact_matches.extend(exact_match);
             outputs.push(json!({
                 "id": item.get("id").cloned().unwrap_or_else(|| json!(index.to_string())),
                 "completion": completion,
@@ -684,6 +683,34 @@ fn evaluate_gguf(
         });
     }
     Ok(results)
+}
+
+/// Context length every backend uses for perplexity in matrix runs, so rows are comparable.
+const PERPLEXITY_CONTEXT: usize = 2048;
+
+/// Chunk starts for QuantLab's perplexity protocol, shared by every backend. It mirrors llama.cpp's
+/// llama-perplexity: non-overlapping chunks of `context_length` tokens (a partial tail is dropped), only the
+/// second half of each chunk is scored, and at least two chunks are required.
+pub(crate) fn perplexity_chunk_starts(token_count: usize, context_length: usize) -> Result<Vec<usize>> {
+    if context_length < 4 {
+        bail!("Perplexity context length must be at least 4 tokens.");
+    }
+    let chunks = token_count / context_length;
+    if chunks < 2 {
+        bail!("Perplexity with a {context_length}-token context needs at least {} tokens of evaluation text, but it encodes to {token_count}; use a longer text or a smaller context length.", 2 * context_length);
+    }
+    Ok((0..chunks).map(|chunk| chunk * context_length).collect())
+}
+
+/// Case- and whitespace-insensitive match that also accepts the answer followed by more text, because
+/// greedy completions rarely stop right after the answer: "Paris. It is…" matches "Paris", "Parisian" does not.
+pub(crate) fn answer_matches(completion: &str, expected: &str) -> bool {
+    let normalize = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+    let (answer, reference) = (normalize(completion), normalize(expected));
+    if reference.is_empty() {
+        return answer.is_empty();
+    }
+    answer.strip_prefix(&reference).is_some_and(|rest| rest.chars().next().is_none_or(|next| !next.is_alphanumeric()))
 }
 
 fn parse_perplexity(output: &str) -> Option<f64> {
@@ -979,24 +1006,13 @@ fn run_matrix(
     if batch_size == 0 || prompt_tokens == 0 || generation_tokens == 0 || repeats == 0 {
         bail!("Batch size, token counts, and repeats must be positive.");
     }
-    if benchmark.is_some_and(|backend| !["llama.cpp", "vllm", "candle"].contains(&backend)) {
-        bail!("Benchmark backend must be llama.cpp, vllm, or candle.");
+    if benchmark == Some("candle") {
+        bail!("Candle runs only unquantized safetensors models, so it cannot benchmark quantized matrix artifacts; use llama.cpp for GGUF or vllm for other methods (or `quantlab benchmark --backend candle` on the base model).");
     }
-    let methods = methods_spec.split(',').map(|item| {
-        let (method, variant) = item.trim().split_once(':').context("Methods must use method:variant syntax")?;
-        let method = method.trim().to_ascii_lowercase();
-        if variant.trim().is_empty() || !["gguf", "bnb", "gptq", "awq", "fp8"].contains(&method.as_str()) {
-            bail!("Unsupported method entry {item:?}; choose gguf, bnb, gptq, awq, or fp8.");
-        }
-        let variant = if method == "gguf" || method == "gptq" || method == "awq" { variant.trim().to_ascii_uppercase() } else { variant.trim().to_ascii_lowercase() };
-        if method == "gguf" && !["Q2_K", "Q3_K_M", "Q4_K_M", "Q5_K_M", "Q6_K", "Q8_0"].contains(&variant.as_str()) {
-            bail!("Unsupported GGUF quantization {variant:?}.");
-        }
-        Ok((method, variant))
-    }).collect::<Result<Vec<_>>>()?;
-    if methods.is_empty() || methods.iter().collect::<std::collections::HashSet<_>>().len() != methods.len() {
-        bail!("Specify a non-empty method list without duplicate variants.");
+    if benchmark.is_some_and(|backend| !["llama.cpp", "vllm"].contains(&backend)) {
+        bail!("Benchmark backend must be llama.cpp or vllm.");
     }
+    let methods = parse_methods(methods_spec)?;
     if benchmark == Some("llama.cpp") && methods.iter().any(|(method, _)| method != "gguf") {
         bail!("The llama.cpp benchmark backend only supports GGUF artifacts; select vllm for other quantization methods.");
     }
@@ -1065,13 +1081,13 @@ fn run_matrix(
             };
             let candle_model = candle_backend::supports_local_model(&artifact);
             let perplexity = if let Some(path) = eval_text {
-                if method == "gguf" { Some(perplexity_gguf(&artifact, path)?) }
-                else if candle_model { Some(candle_backend::evaluate_perplexity(&artifact, path, 512, None)?["perplexity"].as_f64().context("Candle evaluator omitted perplexity")?) }
-                else { Some(call_python_adapter("perplexity", &[artifact.clone().into_os_string(), path.as_os_str().to_owned(), "512".into(), "".into()])?["perplexity"].as_f64().context("Perplexity adapter omitted score")?) }
+                if method == "gguf" { Some(perplexity_gguf(&artifact, path, PERPLEXITY_CONTEXT)?) }
+                else if candle_model { Some(candle_backend::evaluate_perplexity(&artifact, path, PERPLEXITY_CONTEXT)?["perplexity"].as_f64().context("Candle evaluator omitted perplexity")?) }
+                else { Some(call_python_adapter("perplexity", &[artifact.clone().into_os_string(), path.as_os_str().to_owned(), PERPLEXITY_CONTEXT.to_string().into()])?["perplexity"].as_f64().context("Perplexity adapter omitted score")?) }
             } else { None };
             let prompt_result = if let Some(suite) = prompt_suite {
                 if method == "gguf" && judge_model.is_none() {
-                    Some(evaluate_gguf(&artifact, None, Some(suite), 128, None)?["custom"].clone())
+                    Some(evaluate_gguf(&artifact, None, Some(suite), 128, PERPLEXITY_CONTEXT)?["custom"].clone())
                 } else if candle_model && judge_model.is_none_or(|judge| candle_backend::supports_local_model(std::path::Path::new(judge))) {
                     let prompts: Value = serde_json::from_slice(&fs::read(suite).context("Could not read prompt suite")?)?;
                     Some(candle_backend::evaluate_prompt_suite(&artifact, &prompts, 128, judge_model.map(std::path::Path::new))?)
@@ -1086,8 +1102,6 @@ fn run_matrix(
             let task_scores = task_result.as_ref().map(|value| value["results"].to_string());
             let metrics = if benchmark == Some("llama.cpp") && method == "gguf" {
                 Some(llama_bench_one(&artifact, repeats, prompt_tokens, generation_tokens, kv_cache_dtype, batch_size)?)
-            } else if benchmark == Some("candle") {
-                Some(candle_backend::benchmark(&artifact, repeats, prompt_tokens, generation_tokens, batch_size)?)
             } else if benchmark == Some("vllm") {
                 Some(call_python_adapter("vllm_benchmark", &[artifact.clone().into_os_string(), repeats.to_string().into(), prompt_tokens.to_string().into(), generation_tokens.to_string().into(), kv_cache_dtype.into(), batch_size.to_string().into()])?)
             } else { None };
@@ -1112,6 +1126,26 @@ fn run_matrix(
     println!("Results database: {}", output_root.join("results.sqlite").display());
     if failures > 0 { bail!("{failures} quantization matrix item(s) failed."); }
     Ok(())
+}
+
+fn parse_methods(methods_spec: &str) -> Result<Vec<(String, String)>> {
+    let methods = methods_spec.split(',').map(|item| {
+        let (method, variant) = item.trim().split_once(':').context("Methods must use method:variant syntax")?;
+        let method = method.trim().to_ascii_lowercase();
+        if variant.trim().is_empty() || !["gguf", "bnb", "gptq", "awq", "fp8"].contains(&method.as_str()) {
+            bail!("Unsupported method entry {item:?}; choose gguf, bnb, gptq, awq, or fp8.");
+        }
+        // GGUF type names are upper case; the Python quantizers parse lower-case variants such as 4bit or nf4.
+        let variant = if method == "gguf" { variant.trim().to_ascii_uppercase() } else { variant.trim().to_ascii_lowercase() };
+        if method == "gguf" && !["Q2_K", "Q3_K_M", "Q4_K_M", "Q5_K_M", "Q6_K", "Q8_0"].contains(&variant.as_str()) {
+            bail!("Unsupported GGUF quantization {variant:?}.");
+        }
+        Ok((method, variant))
+    }).collect::<Result<Vec<_>>>()?;
+    if methods.is_empty() || methods.iter().collect::<std::collections::HashSet<_>>().len() != methods.len() {
+        bail!("Specify a non-empty method list without duplicate variants.");
+    }
+    Ok(methods)
 }
 
 fn resolve_model_path(model: &str, output_root: &std::path::Path) -> Result<PathBuf> {
@@ -1193,18 +1227,14 @@ fn artifact_size(path: &std::path::Path) -> Result<u64> {
     Ok(total)
 }
 
-fn perplexity_gguf(model: &std::path::Path, corpus: &std::path::Path) -> Result<f64> {
+fn perplexity_gguf(model: &std::path::Path, corpus: &std::path::Path, context_length: usize) -> Result<f64> {
     let executable = find_executable("llama-perplexity").context("llama-perplexity was not found on PATH")?;
-    let output = Command::new(executable).args(["-m", &model.to_string_lossy(), "-f", &corpus.to_string_lossy(), "-c", "2048"]).output()?;
+    let output = Command::new(executable).args(["-m", &model.to_string_lossy(), "-f", &corpus.to_string_lossy(), "-c", &context_length.to_string()]).output()?;
     if !output.status.success() {
         bail!("llama-perplexity failed: {}", String::from_utf8_lossy(&output.stderr));
     }
     let text = format!("{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
-    text.lines().filter(|line| {
-        let lower = line.to_ascii_lowercase(); lower.contains("perplexity") || lower.contains("ppl")
-    }).flat_map(|line| line.split(|char: char| !(char.is_ascii_digit() || char == '.' || char == '-')))
-        .filter_map(|value| value.parse::<f64>().ok()).last()
-        .context("Could not find perplexity value in llama-perplexity output")
+    parse_perplexity(&text).context("Could not find perplexity value in llama-perplexity output")
 }
 
 fn llama_bench_one(model: &std::path::Path, repeats: usize, prompt: usize, generation: usize, dtype: &str, batch: usize) -> Result<Value> {
@@ -1234,7 +1264,7 @@ if op == 'quantize':
     value = {'artifact_path': str(quantize_model(a[0], a[1], a[2], a[3], a[4] or None))}
 elif op == 'perplexity':
     from quantlab.evaluate import evaluate_perplexity
-    value = evaluate_perplexity(a[0], a[1], int(a[2]), int(a[3]) if a[3] else None)
+    value = evaluate_perplexity(a[0], a[1], int(a[2]))
 elif op == 'prompt_suite':
     from quantlab.evaluate import evaluate_prompt_suite
     value = evaluate_prompt_suite(a[0], a[1], int(a[2]), a[3] or None)
@@ -1351,6 +1381,53 @@ mod tests {
     fn parses_perplexity_from_tool_output() {
         assert_eq!(parse_perplexity("perplexity = 2.75\n"), Some(2.75));
         assert_eq!(parse_perplexity("no metric found"), None);
+        let llama_output = "perplexity: calculating perplexity over 4 chunks, n_ctx=2048, batch_size=2048, n_seq=1\nperplexity: 2.34 seconds per pass - ETA 0.15 minutes\n[1]6.1234,[2]6.5432,[3]6.7000,[4]6.8123,\nFinal estimate: PPL = 6.8123 +/- 0.04567\n";
+        assert_eq!(parse_perplexity(llama_output), Some(6.8123));
+    }
+
+    #[test]
+    fn perplexity_protocol_uses_full_non_overlapping_chunks() {
+        assert_eq!(perplexity_chunk_starts(4096, 2048).unwrap(), vec![0, 2048]);
+        assert_eq!(perplexity_chunk_starts(7000, 2048).unwrap(), vec![0, 2048, 4096]);
+        assert!(perplexity_chunk_starts(4095, 2048).is_err());
+        assert!(perplexity_chunk_starts(100, 2).is_err());
+    }
+
+    #[test]
+    fn matches_answers_followed_by_more_text() {
+        assert!(answer_matches("  Paris. It is the capital of France.", "paris"));
+        assert!(answer_matches("New   York", "new york"));
+        assert!(answer_matches("4", "4"));
+        assert!(!answer_matches("Parisian food", "Paris"));
+        assert!(!answer_matches("42", "4"));
+        assert!(!answer_matches("The answer is Paris", "Paris"));
+    }
+
+    #[test]
+    fn normalizes_method_variants_for_the_python_quantizers() {
+        assert_eq!(parse_methods("GGUF:q4_k_m, gptq:4BIT ,AWQ:4,bnb:NF4").unwrap(), vec![
+            ("gguf".to_owned(), "Q4_K_M".to_owned()), ("gptq".to_owned(), "4bit".to_owned()),
+            ("awq".to_owned(), "4".to_owned()), ("bnb".to_owned(), "nf4".to_owned()),
+        ]);
+        assert!(parse_methods("gguf:Q4_K_M,gguf:q4_k_m").is_err());
+        assert!(parse_methods("gguf:Q4_0").is_err());
+    }
+
+    #[test]
+    fn pareto_frontier_ignores_rows_missing_measured_metrics() {
+        let row = |variant: &str, perplexity: Option<f64>, size: f64, speed: Option<f64>| ReportRow {
+            method: "gguf".into(), variant: variant.into(), status: "completed".into(), perplexity, custom_score: None,
+            size_gib: Some(size), batch_size: None, kv_cache_dtype: None, tok_s: speed, tok_s_std: None,
+            prefill_ms_estimate: None, ttft_ms: None, error: None,
+        };
+        // No benchmark ran: the frontier is perplexity vs size, and a row without perplexity is not on it.
+        let rows = vec![row("Q4", Some(6.0), 4.0, None), row("Q5", Some(6.5), 5.0, None), row("Q8", None, 8.0, None)];
+        assert_eq!(pareto_keys(&rows), [("gguf", "Q4")].into_iter().collect());
+        // A row missing throughput while others have it is not assumed optimal.
+        let rows = vec![row("Q4", Some(6.0), 4.0, Some(20.0)), row("Q5", Some(5.5), 5.0, Some(15.0)), row("Q8", Some(5.0), 8.0, None)];
+        assert_eq!(pareto_keys(&rows), [("gguf", "Q4"), ("gguf", "Q5")].into_iter().collect());
+        // Size alone is not a trade-off.
+        assert!(pareto_keys(&[row("Q4", None, 4.0, None)]).is_empty());
     }
 
     #[test]

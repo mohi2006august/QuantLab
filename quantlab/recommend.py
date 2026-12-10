@@ -1,4 +1,4 @@
-"""Rank candidate formats by fit and measured quality where available."""
+"""Rank candidate formats by estimated memory fit (measured recommendations live in the CLI)."""
 
 from dataclasses import dataclass
 
